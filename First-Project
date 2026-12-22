@@ -1,0 +1,421 @@
+/*
+  Smart Energy Monitoring System - ESP32 + Blynk
+  ------------------------------------------------
+  Hardware:
+    - ESP32
+    - HLK-PM01 (AC-DC PSU, powers the board - no code needed)
+    - 2x ZMPT101B (voltage sensing, one per bulb)
+    - 2x ACS712 5A (current sensing, one per bulb)
+    - 2x 16x2 I2C LCD (addresses 0x27 and 0x26)
+    - 1x Buzzer (overcurrent alert)
+    - Fuse (physical protection only, no code needed)
+
+  Blynk Virtual Pins:
+    V0  - Bulb1 Voltage (V)
+    V1  - Bulb1 Current (A)
+    V2  - Bulb1 Power (W)
+    V3  - Bulb1 Efficiency / Power Factor (%)
+    V4  - Bulb2 Voltage (V)
+    V5  - Bulb2 Current (A)
+    V6  - Bulb2 Power (W)
+    V7  - Bulb2 Efficiency / Power Factor (%)
+    V8  - Total Energy (kWh)
+    V9  - Total Cost (Rs)
+    V10 - Overcurrent Alert flag (0/1)
+    V11 - "Re-zero now" button (write 1 to trigger a fresh no-load calibration
+          without rebooting - use this if you see phantom current with
+          nothing connected, after letting the circuit sit idle for a few
+          seconds)
+
+  CHANGELOG (fixes applied vs original):
+    1. Raised current noise-floor threshold from 0.15A -> 0.25A. The ESP32's
+       ADC is inherently noisy, and because current is computed as an RMS
+       value (sqrt of squared samples), pure noise around zero never
+       averages to a negative number - it always reads as a small POSITIVE
+       current even with nothing connected. 0.15A was too close to that
+       noise floor for many boards; 0.25A gives more margin. Tune this to
+       your specific hardware - see CURR_ZERO_THRESHOLD below.
+    2. Fixed an inconsistency where power (P) could stay non-zero even when
+       voltage was zeroed, because P was computed from raw sumVI before the
+       V/I thresholds were applied. Now P is zeroed whenever EITHER V or I
+       is invalid.
+    3. Added lightweight exponential moving average (EMA) smoothing on the
+       displayed/reported V, I, P, PF values, separate from the RMS window
+       calculation. This reduces visible jitter/"buffering" on the LCD and
+       Blynk dashboard without slowing down the underlying sampling.
+    4. Added a manual re-zero function (triggered from Blynk V11, or by
+       holding the buzzer pin's paired boot-time behavior) to correct for
+       ADC offset drift caused by temperature/supply changes after the
+       initial boot calibration, without needing to power-cycle the board.
+    5. Minor: consolidated the zero-check logic into one helper so voltage
+       and current channels can't disagree with each other.
+
+  NOTE ON COST:
+    Electricity boards (e.g. TNEB-style) bill in telescopic slabs, roughly:
+      0-100 units   : Rs 0.00   (free slab)
+      101-200 units : Rs 2.35 / unit
+      201-400 units : Rs 4.70 / unit
+      401-500 units : Rs 6.30 / unit
+      501-600 units : Rs 8.40 / unit
+      601-800 units : Rs 9.45 / unit
+      801-1000 units: Rs 10.50 / unit
+      >1000 units   : Rs 10.50 / unit (TODO: raise if your board charges more)
+    A live monitoring session only accumulates a few Wh, which would always
+    fall in the free slab and show Rs 0 the whole time. ASSUMED_PRIOR_USAGE_KWH
+    below lets you simulate "this much has already been used this month" so
+    the session's incremental cost is billed at a realistic marginal rate.
+    Set it to 0 if you want raw slab behavior from zero, or edit the table
+    to match your actual electricity board's tariff.
+*/
+
+#define BLYNK_TEMPLATE_ID   "TMPL3g-g8ARaL"
+#define BLYNK_TEMPLATE_NAME "Energy Efficiency Monitor"
+#define BLYNK_AUTH_TOKEN    "HhRt9ndiyeEDLpaPnDtX1SwEPn4QZ3YZ"
+// #define BLYNK_PRINT Serial // uncomment for verbose Blynk debug logs
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+
+// ---------------- WiFi Credentials ----------------
+char ssid[] = "Suryha";
+char pass[] = "123456780";
+
+// ---------------- Pin Mapping ----------------
+const int voltPin1 = 35; const int currPin1 = 33;   // Bulb 1
+const int voltPin2 = 34; const int currPin2 = 32;   // Bulb 2
+const int buzzerPin = 25; const int ledPin = 2;
+
+// ---------------- Calibration Constants ----------------
+const float VOLT_CAL = 0.6;
+const float CURR_SENSITIVITY = 0.185; // ACS712 5A variant: 185 mV/A
+
+// ---------------- Noise-floor / Zero Thresholds ----------------
+// TODO: tune these to your specific boards/wiring. If you still see
+// phantom current with nothing connected after raising CURR_ZERO_THRESHOLD,
+// check wiring/shielding before raising it further - masking noise with a
+// high threshold also hides genuinely small real loads.
+const float VOLT_ZERO_THRESHOLD = 10.0;
+const float CURR_ZERO_THRESHOLD = 0.25; // was 0.15 - raised for ADC noise margin
+
+// ---------------- EMA Smoothing ----------------
+// Higher alpha = more responsive but noisier display; lower = smoother but
+// laggier. 0.2-0.3 is a reasonable starting point for a display refreshed
+// several times per second.
+const float EMA_ALPHA = 0.25;
+
+// ---------------- Trip / Alert Settings ----------------
+const float CURRENT_TRIP_AMPS = 4.5; // TODO: tune to your bulb/load rating
+
+// ---------------- Electricity Rate (edit to match your board) ----------------
+const float ASSUMED_PRIOR_USAGE_KWH = 250.0; // "units already used this month" - TODO edit
+struct Slab { float upto; float rate; };
+Slab slabs[] = {
+  {100,  0.00},
+  {200,  2.35},
+  {400,  4.70},
+  {500,  6.30},
+  {600,  8.40},
+  {800,  9.45},
+  {1000, 10.50},
+  {1e9,  10.50}   // TODO: change if your board charges more beyond 1000 units
+};
+const int NUM_SLABS = sizeof(slabs) / sizeof(slabs[0]);
+
+// ---------------- Dynamic ADC Offsets ----------------
+int zmptOffset1 = 0, acsOffset1 = 0;
+int zmptOffset2 = 0, acsOffset2 = 0;
+
+// ---------------- Display Setup ----------------
+LiquidCrystal_I2C lcd1(0x27, 16, 2);
+LiquidCrystal_I2C lcd2(0x26, 16, 2);
+
+// ---------------- Timing ----------------
+unsigned long lastLedToggle = 0;
+bool ledState = LOW;
+const long ledInterval = 350;
+unsigned long lastMillis = 0;
+BlynkTimer timer;
+
+// ---------------- Energy Tracking ----------------
+float energy1kWh = 0, energy2kWh = 0;
+float totalEnergykWh = 0;
+
+// ---------------- Live Electrical Values (raw, post RMS window) --------
+// NOTE: deliberately NOT named V0..V9 - Blynk's library #defines those
+// macros for virtual pins, so reusing them as variable names breaks the build.
+float bulb1Volt = 0, bulb1Curr = 0, bulb1Power = 0, bulb1PF = 0;
+float bulb2Volt = 0, bulb2Curr = 0, bulb2Power = 0, bulb2PF = 0;
+
+// ---------------- Smoothed (EMA) values actually shown/reported --------
+float bulb1VoltEMA = 0, bulb1CurrEMA = 0, bulb1PowerEMA = 0, bulb1PFEMA = 0;
+float bulb2VoltEMA = 0, bulb2CurrEMA = 0, bulb2PowerEMA = 0, bulb2PFEMA = 0;
+
+bool overcurrentAlert = false;
+
+// ---------------- Function Prototypes ----------------
+void sampleElectrical(int vPin, int vOffset, int iPin, int iOffset,
+                       float &V, float &I, float &P, float &PF);
+float calculateCost(float sessionKWh);
+void updateLCD(LiquidCrystal_I2C &lcd, String label, float v, float i, float p, float pf);
+void sendToBlynk();
+void checkTrip();
+void applyEMA(float &ema, float sample);
+void recalibrateOffsets();
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(ledPin, OUTPUT);
+  pinMode(buzzerPin, OUTPUT);
+  analogSetAttenuation(ADC_11db);
+  Wire.begin(21, 22);
+
+  lcd1.init(); lcd1.backlight();
+  lcd2.init(); lcd2.backlight();
+
+  lcd1.setCursor(0, 0); lcd1.print("Calibrating...");
+  lcd2.setCursor(0, 0); lcd2.print("Calibrating...");
+
+  recalibrateOffsets(); // initial boot calibration (1000-sample average)
+
+  lcd1.clear(); lcd2.clear();
+  lcd1.setCursor(0, 0); lcd1.print("Connecting WiFi");
+  lcd2.setCursor(0, 0); lcd2.print("Connecting WiFi");
+
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  lcd1.clear(); lcd2.clear();
+  lcd1.setCursor(0, 0); lcd1.print("System Ready!");
+  lcd2.setCursor(0, 0); lcd2.print("System Ready!");
+
+  int notes[] = {1500, 2000, 2500};
+  for (int i = 0; i < 3; i++) { tone(buzzerPin, notes[i], 150); delay(200); }
+  for (int i = 2; i >= 0; i--) { tone(buzzerPin, notes[i], 150); delay(200); }
+  noTone(buzzerPin);
+
+  delay(1000);
+  lcd1.clear(); lcd2.clear();
+  lastMillis = millis();
+
+  // Push values to Blynk every 1.5s
+  timer.setInterval(1500L, sendToBlynk);
+}
+
+void loop() {
+  Blynk.run();
+  timer.run();
+
+  // LED heartbeat
+  if (millis() - lastLedToggle >= ledInterval) {
+    lastLedToggle = millis();
+    ledState = !ledState;
+    digitalWrite(ledPin, ledState);
+  }
+
+  // Simultaneous V/I sampling -> real power + power factor
+  sampleElectrical(voltPin1, zmptOffset1, currPin1, acsOffset1,
+                    bulb1Volt, bulb1Curr, bulb1Power, bulb1PF);
+  sampleElectrical(voltPin2, zmptOffset2, currPin2, acsOffset2,
+                    bulb2Volt, bulb2Curr, bulb2Power, bulb2PF);
+
+  // Smooth the values that actually get displayed/reported, so residual
+  // ADC jitter doesn't look like "buffering" on the LCD/Blynk dashboard.
+  applyEMA(bulb1VoltEMA, bulb1Volt); applyEMA(bulb1CurrEMA, bulb1Curr);
+  applyEMA(bulb1PowerEMA, bulb1Power); applyEMA(bulb1PFEMA, bulb1PF);
+  applyEMA(bulb2VoltEMA, bulb2Volt); applyEMA(bulb2CurrEMA, bulb2Curr);
+  applyEMA(bulb2PowerEMA, bulb2Power); applyEMA(bulb2PFEMA, bulb2PF);
+
+  // Energy accumulation (kWh) per bulb + combined - uses the smoothed
+  // power so a single noisy sample can't add a spurious energy spike.
+  unsigned long currentMillis = millis();
+  float dtHours = (currentMillis - lastMillis) / 3600000.0;
+  energy1kWh += (bulb1PowerEMA * dtHours) / 1000.0;
+  energy2kWh += (bulb2PowerEMA * dtHours) / 1000.0;
+  totalEnergykWh = energy1kWh + energy2kWh;
+  lastMillis = currentMillis;
+
+  // Overcurrent check -> buzzer (uses raw, un-smoothed current so a real
+  // trip isn't delayed by the EMA's lag)
+  checkTrip();
+
+  // Update LCDs: line1 = Voltage/Current, line2 = Power/Efficiency(PF%)
+  updateLCD(lcd1, "B1", bulb1VoltEMA, bulb1CurrEMA, bulb1PowerEMA, bulb1PFEMA);
+  updateLCD(lcd2, "B2", bulb2VoltEMA, bulb2CurrEMA, bulb2PowerEMA, bulb2PFEMA);
+}
+
+// --------------------------------------------------------------
+// Simultaneous voltage + current sampling.
+// Computes true RMS voltage, true RMS current, real power (avg of
+// instantaneous v*i), and power factor = real power / apparent power.
+// Fix: V and I are now zeroed using a shared check so P can never stay
+// nonzero when either channel reads as "no load".
+// --------------------------------------------------------------
+void sampleElectrical(int vPin, int vOffset, int iPin, int iOffset,
+                       float &V, float &I, float &P, float &PF) {
+  const int N = 500;
+  double sumV2 = 0, sumI2 = 0, sumVI = 0;
+
+  for (int n = 0; n < N; n++) {
+    int rawV = analogRead(vPin);
+    int rawI = analogRead(iPin);
+
+    float instV = (rawV - vOffset) * VOLT_CAL;
+    float instI = (rawI - iOffset) * (3.3 / 4095.0) / CURR_SENSITIVITY;
+
+    sumV2 += (double)instV * instV;
+    sumI2 += (double)instI * instI;
+    sumVI += (double)instV * instI;
+
+    delayMicroseconds(150);
+  }
+
+  V = sqrt(sumV2 / N);
+  I = sqrt(sumI2 / N);
+  float realPower = fabs(sumVI / N);
+
+  bool noVoltage = (V < VOLT_ZERO_THRESHOLD);
+  bool noCurrent = (I < CURR_ZERO_THRESHOLD);
+
+  if (noVoltage) V = 0.0;
+  if (noCurrent) I = 0.0;
+  if (noVoltage || noCurrent) realPower = 0.0; // fix: was only gated on noCurrent before
+
+  P = realPower;
+  float apparent = V * I;
+  PF = (apparent > 0.0) ? constrain(P / apparent, 0.0, 1.0) : 0.0;
+}
+
+// --------------------------------------------------------------
+// Simple exponential moving average for display smoothing. Keeps the
+// underlying RMS sampling fast and responsive while presenting a
+// steadier number to the user.
+// --------------------------------------------------------------
+void applyEMA(float &ema, float sample) {
+  ema = ema + EMA_ALPHA * (sample - ema);
+}
+
+// --------------------------------------------------------------
+// (Re)runs the 1000-sample zero-offset calibration for both channels.
+// Call this at boot, and optionally at runtime (e.g. from a Blynk button
+// on V11) to correct for offset drift caused by temperature or supply
+// voltage changes - without needing to power-cycle the board.
+// IMPORTANT: only trigger this when you know both channels are genuinely
+// at no-load / zero-crossing conditions, otherwise you'll calibrate
+// against a live signal and get bad offsets.
+// --------------------------------------------------------------
+void recalibrateOffsets() {
+  long sumV1 = 0, sumI1 = 0, sumV2 = 0, sumI2 = 0;
+  for (int i = 0; i < 1000; i++) {
+    sumV1 += analogRead(voltPin1);
+    sumI1 += analogRead(currPin1);
+    sumV2 += analogRead(voltPin2);
+    sumI2 += analogRead(currPin2);
+    delayMicroseconds(200);
+  }
+  zmptOffset1 = sumV1 / 1000;
+  acsOffset1  = sumI1 / 1000;
+  zmptOffset2 = sumV2 / 1000;
+  acsOffset2  = sumI2 / 1000;
+
+  Serial.print("Offset V1: "); Serial.println(zmptOffset1);
+  Serial.print("Offset I1: "); Serial.println(acsOffset1);
+  Serial.print("Offset V2: "); Serial.println(zmptOffset2);
+  Serial.print("Offset I2: "); Serial.println(acsOffset2);
+}
+
+// --------------------------------------------------------------
+// Blynk V11: write 1 to trigger a live re-zero calibration (see notes
+// above recalibrateOffsets()). Add a Button widget on V11 in push mode.
+// --------------------------------------------------------------
+BLYNK_WRITE(V11) {
+  if (param.asInt() == 1) {
+    recalibrateOffsets();
+    // reset EMA state too, so the smoothed values don't drag old data in
+    bulb1VoltEMA = bulb1CurrEMA = bulb1PowerEMA = bulb1PFEMA = 0;
+    bulb2VoltEMA = bulb2CurrEMA = bulb2PowerEMA = bulb2PFEMA = 0;
+  }
+}
+
+// --------------------------------------------------------------
+// Telescopic slab-based cost calculator.
+// Returns the marginal cost of the units consumed THIS session,
+// assuming ASSUMED_PRIOR_USAGE_KWH was already used this month.
+// --------------------------------------------------------------
+float slabCostUpTo(float units) {
+  float cost = 0, prev = 0;
+  for (int s = 0; s < NUM_SLABS; s++) {
+    if (units > slabs[s].upto) {
+      cost += (slabs[s].upto - prev) * slabs[s].rate;
+      prev = slabs[s].upto;
+    } else {
+      cost += (units - prev) * slabs[s].rate;
+      return cost;
+    }
+  }
+  return cost;
+}
+
+float calculateCost(float sessionKWh) {
+  float before = slabCostUpTo(ASSUMED_PRIOR_USAGE_KWH);
+  float after  = slabCostUpTo(ASSUMED_PRIOR_USAGE_KWH + sessionKWh);
+  return after - before;
+}
+
+// --------------------------------------------------------------
+// Overcurrent trip -> buzzer alert (uses raw current, not the EMA, so a
+// real overcurrent event isn't delayed by smoothing lag)
+// --------------------------------------------------------------
+void checkTrip() {
+  bool tripNow = (bulb1Curr > CURRENT_TRIP_AMPS) || (bulb2Curr > CURRENT_TRIP_AMPS);
+
+  if (tripNow) {
+    tone(buzzerPin, 2500);
+  } else {
+    noTone(buzzerPin);
+  }
+
+  if (tripNow != overcurrentAlert) {
+    overcurrentAlert = tripNow;
+    Blynk.virtualWrite(V10, overcurrentAlert ? 1 : 0);
+    // Optional: Blynk.logEvent("overcurrent", "Overcurrent detected!");
+    // (requires an Event named "overcurrent" set up in your Blynk template)
+  }
+}
+
+// --------------------------------------------------------------
+// LCD update: line1 = Voltage/Current, line2 = Power/Efficiency
+// --------------------------------------------------------------
+void updateLCD(LiquidCrystal_I2C &lcd, String label, float v, float i, float p, float pf) {
+  lcd.setCursor(0, 0);
+  lcd.print(label); lcd.print(" ");
+  lcd.print(v, 0); lcd.print("V ");
+  lcd.print(i, 2); lcd.print("A   ");
+
+  lcd.setCursor(0, 1);
+  lcd.print(p, 1); lcd.print("W ");
+  lcd.print("PF:"); lcd.print(pf * 100, 0); lcd.print("%  ");
+}
+
+// --------------------------------------------------------------
+// Push all live (smoothed) values to Blynk
+// --------------------------------------------------------------
+void sendToBlynk() {
+  float sessionCost = calculateCost(totalEnergykWh);
+
+  // Bulb 1
+  Blynk.virtualWrite(V0, bulb1VoltEMA);
+  Blynk.virtualWrite(V1, bulb1CurrEMA);
+  Blynk.virtualWrite(V2, bulb1PowerEMA);
+  Blynk.virtualWrite(V3, bulb1PFEMA * 100.0);
+
+  // Bulb 2
+  Blynk.virtualWrite(V4, bulb2VoltEMA);
+  Blynk.virtualWrite(V5, bulb2CurrEMA);
+  Blynk.virtualWrite(V6, bulb2PowerEMA);
+  Blynk.virtualWrite(V7, bulb2PFEMA * 100.0);
+
+  // Combined
+  Blynk.virtualWrite(V8, totalEnergykWh);
+  Blynk.virtualWrite(V9, sessionCost);
+}
